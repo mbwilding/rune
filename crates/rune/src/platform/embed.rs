@@ -1,15 +1,18 @@
 //! Embedded GPU surface host for native views that own their own window and frame loop:
-//! `CAMetalLayer` on Apple (UIKit / SwiftUI / AppKit driven by `CADisplayLink`) and
-//! `ANativeWindow` on Android (`SurfaceView` driven by `Choreographer`).
+//! `CAMetalLayer` on Apple (UIKit / SwiftUI / AppKit driven by `CADisplayLink`),
+//! `ANativeWindow` on Android (`SurfaceView` driven by `Choreographer`), and on Windows and
+//! Linux any native window by its raw handle: a Win32 `HWND`, or an X11 or Wayland surface, as
+//! an audio plugin's editor inside a host's window is, the host owning the event loop.
 
 #![allow(unsafe_code)]
 
+#[cfg(any(target_vendor = "apple", target_os = "android"))]
 use std::ffi::c_void;
 #[cfg(target_os = "android")]
 use std::ptr::NonNull;
 #[cfg(target_vendor = "apple")]
 use std::sync::OnceLock;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", desktop_embed))]
 use std::sync::Mutex;
 use std::sync::Arc;
 
@@ -22,7 +25,7 @@ use crate::render::{Gpu, Renderer};
 use crate::runtime::{AppDriver, Env, Runtime, RuntimeCore, Waker};
 use crate::time::Instant;
 use crate::tooling::AppSpec;
-#[cfg(target_vendor = "apple")]
+#[cfg(any(target_vendor = "apple", desktop_embed))]
 use crate::tooling::runtime_for;
 #[cfg(any(target_vendor = "apple", target_os = "android"))]
 use crate::tooling::runtime_for_configured;
@@ -106,6 +109,38 @@ pub(crate) unsafe fn android_gpu_and_surface(
             Ok((Arc::new(gpu), actual_backend, supported))
         },
     )?;
+    *slot = Some(Arc::clone(&gpu));
+    Ok((gpu, surface))
+}
+
+#[cfg(desktop_embed)]
+static DESKTOP_SHARED_GPU: Mutex<Option<Arc<Gpu>>> = Mutex::new(None);
+
+/// A surface on the window `window` of display `display`, and a GPU that can draw to it: the
+/// one other embedded hosts share when it can, so several editors open at once share a device.
+///
+/// # Safety
+/// The handles must name a live window that outlives the returned surface.
+#[cfg(desktop_embed)]
+pub(crate) unsafe fn desktop_gpu_and_surface(
+    display: winit::raw_window_handle::RawDisplayHandle,
+    window: winit::raw_window_handle::RawWindowHandle,
+) -> Result<(Arc<Gpu>, wgpu::Surface<'static>), String> {
+    let make = |instance: &wgpu::Instance| {
+        let target = wgpu::SurfaceTargetUnsafe::RawHandle { raw_display_handle: Some(display), raw_window_handle: window };
+        // SAFETY: the caller guarantees the handles name a live window outliving the surface.
+        unsafe { instance.create_surface_unsafe(target) }.map_err(|e| format!("create_surface_unsafe(window handle): {e}"))
+    };
+    let mut slot = DESKTOP_SHARED_GPU.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(gpu) = slot.as_ref() {
+        let surface = make(&gpu.instance)?;
+        if gpu.adapter.is_surface_supported(&surface) {
+            return Ok((Arc::clone(gpu), surface));
+        }
+    }
+    let instance = Gpu::instance();
+    let surface = make(&instance)?;
+    let gpu = Arc::new(Gpu::try_new(instance, Some(&surface))?);
     *slot = Some(Arc::clone(&gpu));
     Ok((gpu, surface))
 }
@@ -227,6 +262,18 @@ impl LayerHostCore {
                 .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer))
                 .map_err(|e| format!("create_surface_unsafe: {e}"))?
         };
+        Self::from_gpu_and_surface(gpu, surface, viewport, scale)
+    }
+
+    #[cfg(desktop_embed)]
+    unsafe fn from_window_handle(
+        display: winit::raw_window_handle::RawDisplayHandle,
+        window: winit::raw_window_handle::RawWindowHandle,
+        viewport: (f32, f32),
+        scale: f32,
+    ) -> Result<(Self, (f32, f32), f32, Instant), String> {
+        // SAFETY: the caller guarantees the handles name a live window outliving this surface.
+        let (gpu, surface) = unsafe { desktop_gpu_and_surface(display, window) }?;
         Self::from_gpu_and_surface(gpu, surface, viewport, scale)
     }
 
@@ -501,6 +548,36 @@ impl<S: 'static> LayerHost<S> {
     ) -> Result<(), String> {
         // SAFETY: caller upholds `attach_core_animation_layer`'s safety contract.
         unsafe { self.core.attach_core_animation_layer(self.rt.core_mut(), layer, viewport, scale) }
+    }
+
+    /// Attaches a new Rune runtime and GPU surface to a native window the embedder owns and
+    /// whose events it handles: a Win32 `HWND`, or an X11 or Wayland surface, as an audio
+    /// plugin's editor is inside its host's window. The embedder passes input on through
+    /// [`Self::runtime_mut`] (`pointer_move`, `pointer_down`, `wheel`, `key` and the rest),
+    /// calls [`Self::resize`] when the window does, and calls [`Self::frame`] from a timer of
+    /// its own, since the host runs the event loop.
+    ///
+    /// # Safety
+    /// `display` and `window` must name a live window that outlives this `LayerHost` (until
+    /// [`Self::detach_surface`] or drop), and every call must come from that window's thread.
+    #[cfg(desktop_embed)]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn from_window_handle(
+        display: crate::raw_window_handle::RawDisplayHandle,
+        window: crate::raw_window_handle::RawWindowHandle,
+        spec: &AppSpec<S>,
+        state: S,
+        viewport: (f32, f32),
+        scale: f32,
+        dark: bool,
+        wake: Waker,
+    ) -> Result<Self, String> {
+        // SAFETY: caller upholds `from_window_handle`'s safety contract.
+        let (mut core, size, scale, now) = unsafe { LayerHostCore::from_window_handle(display, window, viewport, scale) }?;
+        let host_wake = wake.clone();
+        let mut rt = runtime_for(spec, state, size, Env::new(dark, scale), wake);
+        core.configure_runtime(rt.core_mut(), now);
+        Ok(Self { core, compositor: None, clipboard: None, wake: host_wake, rt })
     }
 
     /// Attaches a new Rune runtime and GPU surface to an Android `ANativeWindow *`.

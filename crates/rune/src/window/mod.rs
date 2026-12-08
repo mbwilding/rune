@@ -159,7 +159,7 @@ pub(crate) use surface::{
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(any(target_os = "macos", target_os = "ios", target_os = "android"), allow(unused_imports))]
 pub(crate) use surface::{pacing_for_present_mode, poll_pace};
-#[cfg(any(target_vendor = "apple", target_os = "android"))]
+#[cfg(any(target_vendor = "apple", target_os = "android", desktop_embed))]
 pub(crate) use surface::surface_config;
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) use surface::surface_config_with;
